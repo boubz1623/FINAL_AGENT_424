@@ -1,4 +1,6 @@
 """Student agent: edit ONLY this file."""
+from tracemalloc import start
+
 from agents.agent import Agent
 from store import register_agent
 from helpers import (LINES, Move, get_valid_moves, execute_move, check_winner,
@@ -9,6 +11,13 @@ import time
 from typing import NamedTuple
 
 import constants
+
+
+_MATE = 1_000_000
+_INF = 2_000_000
+
+class _SearchTimeout(Exception):
+    pass
 
  
 class _Pos(NamedTuple): 
@@ -58,8 +67,7 @@ def _make_config(board):
         if (mask & obs) == 0:
             lines.append(mask)
 
-        if not mask & obs:
-            lines.append(mask)
+
 
     return _GameConfig(n, constants.NUM_SIZES,  
         (1 << (n * n)) - 1, obs,  constants.MAX_PLIES,
@@ -246,6 +254,120 @@ def _outcome(position, config, lines=None):
 
     return (False, 0, "")
 
+class _Searcher:
+    def __init__(self, config, max_player, deadline, *, clock=time.perf_counter):
+        self.config = config 
+        self.max_player = max_player 
+        self.deadL= deadline 
+        self.clock =  clock 
+        self.nodes =  0 
+        self.completed_depth = 0
+        self.timed_out =  False
+
+    def check(self):
+
+        if self.clock() >= self.deadL:
+            raise _SearchTimeout
+
+    def visit(self):
+
+        self.nodes += 1
+
+        if self.nodes & 63 == 0:
+            self.check()
+
+    def evaluate(self, position):
+        return 0
+
+    def search(self, position, depth, alpha=-_INF, beta=_INF):
+
+        self.visit()
+        over, winner, _ = _outcome(position, self.config)
+
+        if over:
+            if winner == 0:
+                return 0
+ 
+            score = _MATE - position.ply 
+ 
+            if winner == self.max_player:
+                return score
+            else:
+                return -score
+            
+        
+        if depth <= 0:
+            return self.evaluate(position)
+
+        maxi  = (position.side == self.max_player)
+        best = -_INF if maxi else _INF
+
+        for move in _gen_moves( position, self.config) : 
+            self.check()
+            child = _apply_move(position, move, self.config)
+            val = self.search(child, depth - 1, alpha, beta)
+
+            if maxi:
+                if val > best:
+                    best = val
+                alpha = max(alpha, best)
+            else:
+                if val < best:
+                    best = val
+                beta = min(beta, best)
+
+            if alpha >= beta:
+                break
+        return best
+
+    def decide(self, position, fallback, max_depth=None):
+        select = fallback
+
+        if not max_depth: 
+            max_depth = self.config.max_plies
+
+        left = self.config.max_plies - position.ply
+        limit = min( left, max_depth) 
+
+        try:
+            for dep in range( 1,  limit + 1):
+ 
+                self.check() 
+                best = -_INF 
+                best_move = None  
+
+                for move, child in  self.root_children(position, fallback):
+                    self.check()
+                    val = self.search(child, dep - 1, best, _INF)
+                    if best_move is None or val > best:
+                        best = val
+                        best_move = move
+
+
+                if best_move is not None:
+
+                    select = best_move
+
+                self.completed_depth = dep
+
+        except _SearchTimeout:
+            self.timed_out = True
+            
+        return select
+
+    def root_children(self, position, fallback):
+        moves = _gen_moves(position, self.config) 
+
+
+        if fallback in moves:
+
+            child = _apply_move(position, fallback, self.config) 
+            yield  fallback, child
+
+        for move in moves:
+            if move != fallback:
+                child = _apply_move(position, move, self.config)
+                yield move, child
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
     def __init__(self):
@@ -277,21 +399,21 @@ class StudentAgent(Agent):
         cfg = _make_config(board) 
         position =  _encode(board, reserves, player, ply) 
 
-
-
         over, _, _ = _outcome(position, cfg)
-        if over:
-            return fallb
-        
- 
-        if time.perf_counter() - start >= constants.STEP_TIME_LIMIT - 0.1:
-            return fallb
+        if over: 
+            return fallb 
 
-        moves = _gen_moves( position, cfg)
-        if not moves:
+        budget = max(0.0, constants.STEP_TIME_LIMIT - 0.1)
+        deadline = start + budget
+
+
+        search = _Searcher(cfg, player, deadline)
+        chosen = search.decide(position, _from_move(fallb, cfg))
+        candidate = _to_move(chosen, cfg)
+
+
+        if candidate in offi: 
+
+            return candidate
+        else:
             return fallb
-        candidate = _to_move( moves[0], cfg) 
-        if candidate in offi:  
-            return candidate  
-  
-        return fallb
