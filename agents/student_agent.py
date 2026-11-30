@@ -15,8 +15,16 @@ import constants
 _MATE = 1_000_000
 _INF = 2_000_000
 
+_TT_CAPACITY = 100_000
+
 class _SearchTimeout(Exception):
     pass
+
+class _Entry(NamedTuple): 
+    depth: int
+    score: int 
+    flag: str
+    move: object
 
  
 class _Pos(NamedTuple): 
@@ -351,7 +359,7 @@ def _mobility(position, config):
 
 
 class _Searcher:
-    def __init__(self, config, max_player, deadline,line_table, *, clock=time.perf_counter):
+    def __init__(self, config, max_player, deadline,line_table, table, history,   *, clock=time.perf_counter):
         self.config = config 
         self.max_player = max_player 
         self.deadL= deadline 
@@ -368,6 +376,11 @@ class _Searcher:
             line_cells.append(cells)
 
         self.line_cells = tuple(line_cells)
+
+        self.table = table
+        self.history = history
+        self.cutoffs = 0
+        self.cache_hits = 0
 
 
 
@@ -417,6 +430,77 @@ class _Searcher:
         else:
             return -score
 
+
+    def key(self, position):
+        cfg = self.config 
+        plies_left = cfg.max_plies - position.ply
+
+        return (
+            position.masks,
+            position.reserves,
+            cfg.obstacle,
+            position.side,
+            plies_left,
+            self.max_player,
+        )
+    
+    def store(self, key, entry):
+        if key not in self.table and len( self.table) >= _TT_CAPACITY:
+
+            oldest = next(iter( self.table))
+
+            self.table.pop(oldest) 
+
+        self.table[key] = entry
+
+    def ordered(self, position, depth, preferred= None ):
+        moves =  _gen_moves(position, self.config )
+        self.check()
+
+        if preferred in moves :
+            child = _apply_move(position, preferred, self.config)
+
+            yield preferred, child 
+
+        rest = []
+        maxi = position.side == self.max_player
+        score_children = depth>=3
+
+        for  idx, move in enumerate(moves ):
+            if (idx & 15) == 0:
+                self.check()
+
+            if move == preferred:
+                continue
+
+
+            child = _apply_move(position, move, self.config)
+            if score_children: 
+                over,  winner, _ = _outcome(child, self.config)
+
+                if not over:
+                    prio =self.evaluate(child)
+                elif winner == 0:
+                    prio = 0
+                else:
+                    prio = _MATE - child.ply
+                    if winner != self.max_player:
+                        prio = -prio
+
+                if not maxi:
+                    prio = -prio
+            else:
+                prio = self.history.get((position.side, *move), 0)
+
+            rest.append(( prio, move, child) )
+
+        rest.sort(key=lambda item: item[0], reverse=True)
+
+        for _, move, child in rest:
+            self.check()
+
+            yield move, child
+
     def search(self, position, depth, alpha=-_INF, beta=_INF):
 
         self.visit()
@@ -436,30 +520,77 @@ class _Searcher:
         
         if depth <= 0:
             return self.evaluate(position)
+        
+        key = self.key(position)
+        entry = self.table.get(key)
+        preferred = None
+
+        if entry is not None:
+            preferred = entry.move
+
+            if entry.depth == depth:
+                if entry.flag == "EXACT":
+                    hit = True
+                elif entry.flag == "LOWER":
+                    hit = entry.score >= beta
+                elif entry.flag == "UPPER":
+                    hit = entry.score <= alpha
+                else:
+                    hit = False
+
+                if hit:
+                    self.cache_hits += 1
+                    return entry.score
+
+
+        alpha0 = alpha
+        beta0 = beta
+
 
         maxi  = (position.side == self.max_player)
         best = -_INF if maxi else _INF
 
-        for move in _gen_moves( position, self.config) : 
-            self.check()
-            child = _apply_move(position, move, self.config)
+        best_move = None
+
+        for move, child in self.ordered(position, depth, preferred):
             val = self.search(child, depth - 1, alpha, beta)
 
             if maxi:
-                if val > best:
+                if best_move is None or val > best:
                     best = val
+                    best_move = move
                 alpha = max(alpha, best)
             else:
-                if val < best:
+                if best_move is None or val < best:
                     best = val
+                    best_move = move
                 beta = min(beta, best)
 
+
             if alpha >= beta:
+                self.cutoffs += 1
+
+                h_key = (position.side, *move)
+                prev = self.history.get(h_key, 0)
+                bonus = depth * depth
+                self.history[h_key] = min(65535, prev + bonus)
                 break
-        return best
+
+        # best vs the window we were given: <= alpha0 is only an upper bound,
+        # >= beta0 only a lower bound, anything in between is exact
+        if best <= alpha0:
+            flag = 'UPPER'
+        elif best >= beta0:
+            flag = 'LOWER'
+        else:
+            flag = 'EXACT'
+        self.store(key, _Entry(depth, best, flag, best_move))
+        return best            
 
     def decide(self, position, fallback, max_depth=None):
         select = fallback
+        prev_best = fallback 
+
 
         if not max_depth: 
             max_depth = self.config.max_plies
@@ -474,8 +605,8 @@ class _Searcher:
                 best = -_INF 
                 best_move = None  
 
-                for move, child in  self.root_children(position, fallback):
-                    self.check()
+                for move, child in  self.root_children(position, dep, prev_best):
+
                     val = self.search(child, dep - 1, best, _INF)
                     if best_move is None or val > best:
                         best = val
@@ -486,6 +617,9 @@ class _Searcher:
 
                     select = best_move
 
+                    prev_best = best_move
+
+
                 self.completed_depth = dep
 
         except _SearchTimeout:
@@ -493,19 +627,10 @@ class _Searcher:
             
         return select
 
-    def root_children(self, position, fallback):
-        moves = _gen_moves(position, self.config) 
+    def root_children(self, position,  depth, prev_best):
 
-
-        if fallback in moves:
-
-            child = _apply_move(position, fallback, self.config) 
-            yield  fallback, child
-
-        for move in moves:
-            if move != fallback:
-                child = _apply_move(position, move, self.config)
-                yield move, child
+        for move, child in self.ordered( position, depth , prev_best ):
+            yield move, child
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
     def __init__(self):
@@ -515,6 +640,9 @@ class StudentAgent(Agent):
         self.name = "StudentAgent"
         self._calls = 0
         self._line_table = _line_table()
+
+        self._table = {}
+        self._history = {}
 
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
@@ -538,6 +666,9 @@ class StudentAgent(Agent):
         cfg = _make_config(board) 
         position =  _encode(board, reserves, player, ply) 
 
+        for h_key in self._history:
+            self._history[h_key] //= 2        
+
         over, _, _ = _outcome(position, cfg)
         if over: 
             return fallb 
@@ -546,7 +677,7 @@ class StudentAgent(Agent):
         deadline = start + budget
 
 
-        search = _Searcher(cfg, player, deadline,  self._line_table)
+        search = _Searcher(cfg, player, deadline,  self._line_table, self._table, self._history)
         chosen = search.decide(position, _from_move(fallb, cfg))
         candidate = _to_move(chosen, cfg)
 
