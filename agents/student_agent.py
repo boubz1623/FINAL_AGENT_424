@@ -1,5 +1,4 @@
 """Student agent: edit ONLY this file."""
-from tracemalloc import start
 
 from agents.agent import Agent
 from store import register_agent
@@ -254,8 +253,105 @@ def _outcome(position, config, lines=None):
 
     return (False, 0, "")
 
+
+def _pattern_score(pattern):
+    # codes: 0 empty, 123 blue S/M/L, 456 brown S/M/L 
+
+    
+    blue = []
+    brown = []
+
+    for x in pattern: 
+
+        if 1 <= x <= 3: 
+            blue.append(x) 
+        elif 4 <= x <= 6:
+            brown.append(x - 3) 
+
+    def strength(own, other):
+        if 3 in other: 
+            return 0 
+ 
+        val = 0
+        for x in own:
+            val += (1, 2, 4)[x - 1]
+ 
+        pen = 1 + 2 * other.count(1) + 4 * other.count(2) 
+        return val * val //  pen
+
+    return strength(blue, brown) - strength(brown, blue)
+
+
+
+def _line_table():
+    table = []
+
+    for code in range(7 ** 4): 
+
+        patt = []
+
+        for _ in range(4):
+            patt.append(code % 7)
+
+            code //= 7
+
+        table.append(_pattern_score(patt))
+
+    return tuple(table)
+
+_MOBILITY_WEIGHT = 4
+
+
+def _mobility(position, config):
+    vis = _visible(position) 
+    dests = _dest(position, config) 
+    masks = position.masks 
+    medium = masks[1] | masks[4]
+    values = []
+
+    for offset in (0, 3):
+        enemy = 3 - offset 
+        opp = vis[enemy] | vis[enemy + 1] |  vis[enemy + 2]
+ 
+        opp_s = masks[enemy] 
+        opp_m = masks[enemy + 1]
+
+        risk_m = vis[offset + 1] & opp_s
+        under = opp_m | (opp_s &  ~medium) 
+
+        risk_l =vis[offset + 2] & under
+        risky = (0, risk_m, risk_l) 
+
+        safe = 0
+
+        for size, dest in enumerate(dests):
+            if not dest:
+                continue
+
+
+            risk =risky[size] 
+            srcs =  vis[offset + size]  & ~risk
+            safe += srcs.bit_count()  * dest.bit_count()
+
+            for src in _cells(risk):
+                src_bit =  1 << src
+                after_lift = opp | src_bit
+
+                opts = dest
+                for line in config.lines:
+                    if (after_lift & line) == line:
+                        opts &= line
+
+                safe += opts.bit_count()
+
+
+        values.append(safe) 
+
+    return values[0] - values[1]
+
+
 class _Searcher:
-    def __init__(self, config, max_player, deadline, *, clock=time.perf_counter):
+    def __init__(self, config, max_player, deadline,line_table, *, clock=time.perf_counter):
         self.config = config 
         self.max_player = max_player 
         self.deadL= deadline 
@@ -263,6 +359,17 @@ class _Searcher:
         self.nodes =  0 
         self.completed_depth = 0
         self.timed_out =  False
+        self.line_table = line_table
+        line_cells = []
+
+        for line in config.lines:
+
+            cells = tuple(_cells(line)) 
+            line_cells.append(cells)
+
+        self.line_cells = tuple(line_cells)
+
+
 
     def check(self):
 
@@ -277,7 +384,38 @@ class _Searcher:
             self.check()
 
     def evaluate(self, position):
-        return 0
+        tops = [0] * (self.config.board_size ** 2)
+        vis = _visible(position)
+
+        for idx, mask in enumerate(vis):
+            digit = idx + 1 
+            for cell in _cells(mask): 
+                tops [cell] = digit 
+ 
+        l_score = 0 
+
+        for cells in self.line_cells: 
+            code=0
+            place=1
+            for cell in cells:
+                digit = tops[cell]
+                code += digit * place
+                place *= 7
+
+            l_score += self.line_table[code]
+
+        mob = _mobility(position, self.config)
+        score = l_score + _MOBILITY_WEIGHT * mob
+
+        if score>100_000:
+            score=100_000 
+        elif score<-100_000: 
+            score=-100_000 
+
+        if self.max_player == 1:
+            return score
+        else:
+            return -score
 
     def search(self, position, depth, alpha=-_INF, beta=_INF):
 
@@ -376,6 +514,7 @@ class StudentAgent(Agent):
         super().__init__()
         self.name = "StudentAgent"
         self._calls = 0
+        self._line_table = _line_table()
 
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
@@ -407,7 +546,7 @@ class StudentAgent(Agent):
         deadline = start + budget
 
 
-        search = _Searcher(cfg, player, deadline)
+        search = _Searcher(cfg, player, deadline,  self._line_table)
         chosen = search.decide(position, _from_move(fallb, cfg))
         candidate = _to_move(chosen, cfg)
 
