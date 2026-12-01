@@ -404,6 +404,10 @@ def _has_winning_move(position, config):
     return bool(_win_scan(position, config, True))
 
 
+def _winning_moves(position, config):
+    return _win_scan(position, config, False)
+
+
 def _placement_threat_line(position, config, wins=None):
 
     if wins is None:
@@ -476,6 +480,151 @@ def _mobility(position, config):
     return values[0] - values[1]
 
 
+_GUARD_OWN = 0.065
+_GUARD_SEARCH = 0.93  
+_GUARD_END = 0.99 
+
+_GUARD_MOVES = 4
+_GUARD_MEMO = 200_000
+
+
+class _GuardTimeout(Exception):
+    pass
+
+
+def _vcf(position, config, attacker, n, memo, deadline):
+
+    if time.perf_counter() > deadline:
+        raise _GuardTimeout
+
+    if position.ply >= config.max_plies:  
+        return False
+    if _has_winning_move(position, config): 
+        return True
+    if n <= 1:
+        return False
+
+    key = (position, n)
+    known = memo.get(key)
+    if known is not None:
+        return known
+
+    result = _vcf_first_move(position, config, attacker, n, memo, deadline) is not None
+
+    if len(memo) >= _GUARD_MEMO:
+        memo.clear()
+    memo[key] = result
+    return result
+
+
+def _vcf_first_move(position, config, attacker, n, memo,  deadline): 
+    for move in _gen_moves(position, config):
+
+        if time.perf_counter() > deadline: 
+            raise _GuardTimeout
+
+        child = _apply_move(position, move, config) 
+        over, winner, _= _outcome(child, config)
+
+        if over: 
+            if winner == attacker:
+                return move
+            
+            continue
+
+        if not _has_winning_move(child._replace(side=attacker), config):
+            continue
+
+        all_lose = True
+
+        for reply in _gen_moves(child, config):
+
+            if time.perf_counter() > deadline:
+                raise _GuardTimeout
+
+            after = _apply_move(child, reply, config)
+            over, winner, _ = _outcome(after, config)
+
+            if over:
+                if winner == attacker:
+                    continue
+                all_lose = False
+                break
+
+            if _has_winning_move(after, config):
+                continue
+
+            if not _vcf(after, config, attacker, n - 1, memo, deadline):
+                all_lose = False
+                break
+
+        if all_lose:
+            return move
+
+    return None
+
+
+def _guard_own_win(position, config, deadline):
+    wins = _winning_moves(position, config)
+    if wins:
+        return wins[0]
+
+    memo = {}
+    try:
+        for n in range(2, _GUARD_MOVES + 1):
+            move = _vcf_first_move(position, config, position.side, n, memo, deadline)
+            if move is not None:
+                return move
+    except _GuardTimeout:
+        pass
+
+    return None
+
+
+def _guard_veto(position, config, selected, root_scores, deadline):
+    opponent = 3 - position.side
+    lost = -(_MATE - config.max_plies)
+
+    ranked = []
+    for m, v in root_scores.items():
+        if m != selected and v > lost:
+            ranked.append((v, m))
+
+    ranked.sort(key=lambda item: -item[0])
+
+    stats = {'guard_checked': 0, 'guard_vetoes': 0, 'guard_unknown': False}
+
+    memo = {}
+
+    candidates = [selected]
+    for _, m in ranked:
+        candidates.append(m)
+
+    for move in candidates:
+        child = _apply_move(position, move, config)
+        over, winner, _ = _outcome(child, config)
+        stats['guard_checked'] += 1
+
+        if over:
+             
+            if winner !=  opponent:
+                return move, stats
+            stats['guard_vetoes']  += 1
+            continue
+
+        try:
+            if not _vcf(child, config,  opponent, _GUARD_MOVES, memo, deadline):
+                return move, stats 
+        except _GuardTimeout: 
+            
+            stats['guard_unknown'] = True
+            return move, stats
+
+        stats['guard_vetoes'] +=1 
+
+    return selected, stats
+
+
 class _Searcher:
     def __init__(self, config, max_player, deadline,line_table, table, history,   *, clock=time.perf_counter):
         self.config = config 
@@ -522,6 +671,10 @@ class _Searcher:
             touched.append(tuple(row))
 
         self.touched = tuple(touched)
+
+        self.partial_used = False
+        self.root_scores = {}
+        self.proved_win = False
 
     def check(self):
 
@@ -879,33 +1032,56 @@ class _Searcher:
         left = self.config.max_plies - position.ply
         limit = min( left, max_depth) 
 
+        self.root_scores = {}
+        self.proved_win = False 
+        scores = {} 
+
+
         try:
             for dep in range( 1,  limit + 1):
  
                 self.check() 
                 best = -_INF 
-                best_move = None  
+                best_move = prev_best
+                first_done = False
+                scores = {}
 
                 for move, child in  self.root_children(position, dep, prev_best):
-
+                    self.check()
                     val = self.search(child, dep - 1, best, _INF)
-                    if best_move is None or val > best:
+                    scores[move] = val
+
+                    if not first_done or val > best:
                         best = val
                         best_move = move
 
+                        if first_done:
 
-                if best_move is not None:
+                            select = move 
+                            self.partial_used = True 
 
-                    select = best_move
+                    first_done = True
 
-                    prev_best = best_move
+                    if best >= _MATE - self.config.max_plies:
 
+
+                        self.proved_win = True
+                        return best_move
+
+
+                select = best_move
+                prev_best = best_move
 
                 self.completed_depth = dep
+                self.partial_used = False
+                self.root_scores = scores
 
-        except _SearchTimeout:
+        except _SearchTimeout: 
             self.timed_out = True
-            
+
+            if not self.root_scores:  
+                self.root_scores = scores
+           
         return select
 
     def root_children(self, position,  depth, prev_best):
@@ -929,6 +1105,7 @@ class StudentAgent(Agent):
 
         self._table = {}
         self._history = {}
+        self.last_stats = {}
 
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
@@ -946,6 +1123,7 @@ class StudentAgent(Agent):
         offi = get_valid_moves(board, reserves, player)  
         fallb = offi[0] 
         if not constants.ALLOW_MOVES or constants.WIN_LENGTH != 4: 
+            self.last_stats = {'fallback': True, 'reason': 'optional_rules', 'elapsed_s': time.perf_counter() - start}
             return fallb 
         
 
@@ -955,21 +1133,44 @@ class StudentAgent(Agent):
         for h_key in self._history:
             self._history[h_key] //= 2        
 
-        over, _, _ = _outcome(position, cfg)
-        if over: 
-            return fallb 
+        budget = min(1.9, max(0, constants.STEP_TIME_LIMIT - 0.1))
 
-        budget = max(0.0, constants.STEP_TIME_LIMIT - 0.1)
-        deadline = start + budget
+        over, _, _ = _outcome(position, cfg)
+        if not over:
+            own = _guard_own_win(position, cfg, start + _GUARD_OWN * budget)
+
+            if own is not None:
+                result = _to_move(own, cfg)
+
+                if result in offi:
+                    self.last_stats = {'guard_own_win': True, 'completed_depth': 0,
+                                       'nodes': 0, 'tactical_nodes': 0, 'cutoffs': 0, 'cache_hits': 0,
+                                       'timeout': False, 'partial_used': False, 'fallback': False,
+                                       'table_entries': len(self._table), 'elapsed_s': time.perf_counter() - start}
+                    return result
+
+        deadline = start + _GUARD_SEARCH * budget
 
 
         search = _Searcher(cfg, player, deadline,  self._line_table, self._table, self._history)
         chosen = search.decide(position, _from_move(fallb, cfg))
+
+        guard = {'guard_checked': 0, 'guard_vetoes': 0, 'guard_unknown': False}
+        guard_start = time.perf_counter()
+
+        if not search.proved_win:
+            chosen, guard = _guard_veto(position, cfg, chosen, search.root_scores, start + _GUARD_END * budget)
+
+        guard['guard_s'] = time.perf_counter() - guard_start
+
         candidate = _to_move(chosen, cfg)
+        if candidate not in offi:
+            candidate = fallb
 
-
-        if candidate in offi: 
-
-            return candidate
-        else:
-            return fallb
+        self.last_stats = {'completed_depth': search.completed_depth, 'nodes': search.nodes,
+                           'tactical_nodes': search.tactical_nodes, 'cutoffs': search.cutoffs,
+                           'cache_hits': search.cache_hits, 'timeout': search.timed_out,
+                           'partial_used': search.partial_used,
+                           'fallback': search.completed_depth == 0 and candidate == fallb,
+                           'table_entries': len(self._table), 'elapsed_s': time.perf_counter() - start, **guard}
+        return candidate
