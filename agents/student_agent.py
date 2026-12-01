@@ -16,7 +16,7 @@ _MATE = 1_000_000
 _INF = 2_000_000
 
 _TT_CAPACITY = 100_000
-
+_TACTICAL_PLIES = 2
 class _SearchTimeout(Exception):
     pass
 
@@ -307,6 +307,124 @@ def _line_table():
 
     return tuple(table)
 
+def _win_scan(position, config, first_only):
+
+
+    if position.ply >=  config.max_plies:
+        return []
+
+    vis = _visible(position)
+    offset = (position.side -1) * 3
+    enemy = 3 -offset 
+
+    own = vis[offset] | vis[offset + 1] | vis[offset + 2]
+    opp = vis[enemy] | vis[enemy + 1] |  vis[enemy + 2]
+    lines =  config.lines
+
+    targets = 0
+
+    for line in lines:
+        missing = line & ~own
+        
+        if missing and (missing & (missing - 1)) == 0:
+            targets |= missing 
+
+    if not targets:
+        return []
+    
+
+    dests = _dest(position, config)
+    wins = []
+
+    for size in range(config.num_sizes):
+
+        if not position.reserves[offset + size]:
+            continue
+
+        for dest in _cells(targets & dests[size]):
+            bit = 1 << dest 
+            after_opp= opp & ~bit
+            after_own = own |  bit
+
+            if any( (after_opp & line ) == line for line in lines):
+                continue
+
+
+            if any((after_own & line) == line for line in lines):
+                wins.append((None, dest, size))
+
+
+                if first_only:
+                    return wins
+
+    masks = position.masks
+    for src in _cells(own):
+        src_bit = 1 << src
+
+        if vis[offset] & src_bit:
+            size = 0
+        elif vis[offset + 1] & src_bit:
+            size = 1
+        else:
+            size = 2
+
+        dmask = targets & dests[size]
+        if not dmask:
+            continue
+
+        base_own = own & ~src_bit
+        base_opp = opp
+
+
+        for lower in range(size - 1, -1, -1):
+            if masks[offset + lower] & src_bit:
+                base_own |= src_bit
+                break
+            if masks[enemy + lower] & src_bit:
+                base_opp |= src_bit
+                break
+
+        for dest in _cells(dmask):
+            bit = 1 << dest
+            after_opp = base_opp & ~bit
+            after_own = base_own | bit
+
+            if any((after_opp & line) == line for line in lines):
+                continue
+
+            if any((after_own & line) == line for line in lines):
+                wins.append((src, dest, size))
+                if first_only:
+                    return wins
+
+    return wins
+
+
+def _has_winning_move(position, config):
+    return bool(_win_scan(position, config, True))
+
+
+def _placement_threat_line(position, config, wins=None):
+
+    if wins is None:
+        wins = _win_scan(position, config, False)
+
+    for src, dest, _ in wins:
+
+        if src is None:
+            vis = _visible(position)
+            offset = (position.side - 1) * 3
+            own = vis[offset] | vis[offset + 1] | vis[offset + 2]
+
+            bit = 1 << dest
+
+            for line in config.lines:
+                if line & ~own == bit:
+                    return line
+
+    return 0
+
+
 _MOBILITY_WEIGHT = 4
 
 
@@ -382,7 +500,28 @@ class _Searcher:
         self.cutoffs = 0
         self.cache_hits = 0
 
+        self.tactical_plies = _TACTICAL_PLIES
+        self.tactical_nodes = 0
 
+        n = config.board_size ** 2
+        self.n_cells = n
+
+        through = []
+        for cell in range(n):
+            through.append(tuple(line for line in config.lines if (line >> cell) & 1))
+
+        touched = []
+        for src in range(n + 1):
+            row = []
+            for dest in range(n):
+                if src == n:
+                    row.append(through[dest])
+                else:
+                    extra = tuple(line for line in through[src] if not (line >> dest) & 1)
+                    row.append(through[dest] + extra)
+            touched.append(tuple(row))
+
+        self.touched = tuple(touched)
 
     def check(self):
 
@@ -430,6 +569,35 @@ class _Searcher:
         else:
             return -score
 
+    def terminal(self, position, move=None):
+
+        lines = None
+
+        if move is not None:
+            if move[0] is None:
+                src = self.n_cells
+            else:
+                src = move[0]
+            lines = self.touched[src][move[1]]
+
+        over, winner, _ = _outcome(position, self.config, lines)
+
+        if not over:
+            return None
+        if winner == 0:
+            return 0
+
+        score = _MATE - position.ply
+        if winner == self.max_player:
+            return score
+        return -score
+
+    def wins(self, position):
+        return tuple(_win_scan(position, self.config, False))
+
+    def has_win(self, position):
+        return _has_winning_move(position, self.config)
+
 
     def key(self, position):
         cfg = self.config 
@@ -442,6 +610,7 @@ class _Searcher:
             position.side,
             plies_left,
             self.max_player,
+            self.tactical_plies,
         )
     
     def store(self, key, entry):
@@ -457,10 +626,16 @@ class _Searcher:
         moves =  _gen_moves(position, self.config )
         self.check()
 
-        if preferred in moves :
-            child = _apply_move(position, preferred, self.config)
+        wins = set(self.wins(position))
 
-            yield preferred, child 
+        for move in moves:
+            if move in wins:
+                yield move, _apply_move( position,  move, self.config)
+ 
+        if preferred in moves and preferred not in wins:
+            child = _apply_move( position, preferred, self.config)
+
+            yield preferred, child  
 
         rest = []
         maxi = position.side == self.max_player
@@ -470,22 +645,18 @@ class _Searcher:
             if (idx & 15) == 0:
                 self.check()
 
-            if move == preferred:
+            if move in wins or move == preferred:
                 continue
 
 
-            child = _apply_move(position, move, self.config)
-            if score_children: 
-                over,  winner, _ = _outcome(child, self.config)
 
-                if not over:
-                    prio =self.evaluate(child)
-                elif winner == 0:
-                    prio = 0
-                else:
-                    prio = _MATE - child.ply
-                    if winner != self.max_player:
-                        prio = -prio
+            child = _apply_move(position, move, self.config)
+            if score_children:  
+                prio = self.terminal(child) 
+
+                if prio is None:
+
+                    prio = self.evaluate(child)
 
                 if not maxi:
                     prio = -prio
@@ -501,25 +672,136 @@ class _Searcher:
 
             yield move, child
 
-    def search(self, position, depth, alpha=-_INF, beta=_INF):
+
+    def tactical(self, position, extra, alpha, beta, known=0):
+ 
+        self.visit()
+        self.tactical_nodes +=1
+        cfg = self.config 
+
+        if known < 1:
+            terminal = self.terminal(position)
+            if terminal is not None:
+                return terminal
+
+        if known < 2 and self.has_win(position):
+            score = _MATE - position.ply - 1
+            if position.side == self.max_player:
+                return score
+            return -score
+
+        if extra <= 0: 
+            return self.evaluate(position)  
+
+
+
+        swapped = position._replace(side=3 -position.side)
+
+        if position.ply + 2 > cfg.max_plies:
+            return self.evaluate(position)
+
+        swapped_wins = self.wins(swapped) 
+        if not swapped_wins:
+            return self.evaluate(position) 
+
+        maxi = (position.side  == self.max_player)
+        best = -_INF if maxi else  _INF
+        defences = [] 
+        losing = [] 
+
+        slow_loss = _MATE -position.ply - 2
+        if maxi:
+            slow_loss =  -slow_loss
+
+
+        threat = _placement_threat_line(swapped, cfg, swapped_wins)
+
+        for move in _gen_moves(position, cfg):
+            self.check()
+            src = move[0] 
+            dest = move[1] 
+
+            misses = threat and not (threat >> dest) & 1 and (src is None or not (threat >> src) & 1)
+            if misses:
+                if src is None:
+
+                    losing.append(slow_loss)
+                    continue
+
+                child = _apply_move(position, move, cfg)
+                terminal = self.terminal(child, move)
+
+                if terminal is None:
+                    losing.append(slow_loss)
+                elif terminal == 0 or (terminal > 0) == maxi:
+                    defences.append((child, terminal))
+                else:
+                    losing.append(terminal)
+                continue
+
+            child = _apply_move(position, move, cfg)
+            terminal = self.terminal(child, move)
+
+            if terminal is not None:
+                if terminal == 0 or (terminal > 0) == maxi:
+                    defences.append((child, terminal))
+                else:
+                    losing.append(terminal)
+
+            elif self.has_win(child):
+                loss = _MATE - child.ply - 1
+                if maxi:
+                    loss = -loss
+                losing.append(loss)
+
+
+            else:
+                defences.append((child, None))
+
+        if not defences:
+            if maxi:
+                return max(losing)
+            return min(losing)
+
+        if losing:
+
+            if maxi:
+                best = max(losing)  
+            else: 
+                best = min(losing) 
+
+        for child, terminal in defences:
+            self.check()
+
+            if terminal is not  None:
+                val = terminal
+            else:
+                val = self.tactical(child, extra - 1, alpha, beta, 2)
+
+            if maxi:
+                best = max(best, val)
+                alpha = max(alpha, best)
+            else:
+                best = min(best, val) 
+                beta = min(beta, best) 
+
+            if alpha >= beta:
+                self.cutoffs += 1
+                break 
+
+        return best
+
+    def search(self, position, depth, alpha=-_INF, beta=_INF, last_move=None):
 
         self.visit()
-        over, winner, _ = _outcome(position, self.config)
+        terminal = self.terminal(position, last_move)
 
-        if over:
-            if winner == 0:
-                return 0
- 
-            score = _MATE - position.ply 
- 
-            if winner == self.max_player:
-                return score
-            else:
-                return -score
+        if terminal is not None:
+            return terminal
             
         
         if depth <= 0:
-            return self.evaluate(position)
+            return self.tactical( position, self.tactical_plies, alpha, beta, 1) 
         
         key = self.key(position)
         entry = self.table.get(key)
@@ -553,7 +835,7 @@ class _Searcher:
         best_move = None
 
         for move, child in self.ordered(position, depth, preferred):
-            val = self.search(child, depth - 1, alpha, beta)
+            val = self.search(child, depth - 1, alpha, beta, move)
 
             if maxi:
                 if best_move is None or val > best:
@@ -576,8 +858,7 @@ class _Searcher:
                 self.history[h_key] = min(65535, prev + bonus)
                 break
 
-        # best vs the window we were given: <= alpha0 is only an upper bound,
-        # >= beta0 only a lower bound, anything in between is exact
+
         if best <= alpha0:
             flag = 'UPPER'
         elif best >= beta0:
@@ -628,9 +909,14 @@ class _Searcher:
         return select
 
     def root_children(self, position,  depth, prev_best):
+        if prev_best in _gen_moves(position, self.config):
+
+            yield prev_best,  _apply_move(position, prev_best,  self.config)
 
         for move, child in self.ordered( position, depth , prev_best ):
-            yield move, child
+
+            if move != prev_best:
+                yield move, child 
 @register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
     def __init__(self):
