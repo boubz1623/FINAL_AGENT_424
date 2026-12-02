@@ -7,6 +7,7 @@ from helpers import (LINES, Move, get_valid_moves, execute_move, check_winner,
 from constants import *
 import numpy as np
 import time
+import gc
 from typing import NamedTuple
 
 import constants
@@ -17,6 +18,7 @@ _INF = 2_000_000
 
 _TT_CAPACITY = 100_000
 _TACTICAL_PLIES = 2
+_MEMO_CAP = 150_000
 class _SearchTimeout(Exception):
     pass
 
@@ -626,7 +628,8 @@ def _guard_veto(position, config, selected, root_scores, deadline):
 
 
 class _Searcher:
-    def __init__(self, config, max_player, deadline,line_table, table, history,   *, clock=time.perf_counter):
+    def __init__(self, config, max_player, deadline,line_table, table, history,   *, clock=time.perf_counter,
+                 tactical_plies=_TACTICAL_PLIES, use_cache=True, capacity=_TT_CAPACITY, eval_cache=None): 
         self.config = config 
         self.max_player = max_player 
         self.deadL= deadline 
@@ -649,7 +652,7 @@ class _Searcher:
         self.cutoffs = 0
         self.cache_hits = 0
 
-        self.tactical_plies = _TACTICAL_PLIES
+        self.tactical_plies = tactical_plies
         self.tactical_nodes = 0
 
         n = config.board_size ** 2
@@ -676,6 +679,20 @@ class _Searcher:
         self.root_scores = {}
         self.proved_win = False
 
+        self.use_cache = use_cache
+        self.capacity = capacity
+
+        self.outcome_cache = {}
+        self.wins_cache ={}
+
+        self.haswin_cache = {}
+
+
+        if eval_cache is None:
+            eval_cache ={}
+
+        self.eval_cache = eval_cache 
+
     def check(self):
 
         if self.clock() >= self.deadL:
@@ -689,6 +706,18 @@ class _Searcher:
             self.check()
 
     def evaluate(self, position):
+        val = self.eval_cache.get(position.masks)
+
+        if val is None:
+            val = self._evaluate(position ) 
+ 
+            if len(self.eval_cache) < _MEMO_CAP:
+
+                self.eval_cache[position.masks] = val
+
+        return val
+
+    def _evaluate(self, position):
         tops = [0] * (self.config.board_size ** 2)
         vis = _visible(position)
 
@@ -724,6 +753,13 @@ class _Searcher:
 
     def terminal(self, position, move=None):
 
+        key = (position.masks, position.reserves, position.side,  position.ply)
+        val = self.outcome_cache.get( key, False) 
+
+
+        if val is not False:
+            return val
+
         lines = None
 
         if move is not None:
@@ -736,20 +772,48 @@ class _Searcher:
         over, winner, _ = _outcome(position, self.config, lines)
 
         if not over:
-            return None
-        if winner == 0:
-            return 0
+            val = None
+        elif winner == 0:
+            val = 0
+        else:
+            val = _MATE - position.ply
+            if winner != self.max_player:
 
-        score = _MATE - position.ply
-        if winner == self.max_player:
-            return score
-        return -score
+                val = -val
+
+        if len(self.outcome_cache) < _MEMO_CAP:
+            self.outcome_cache[key] = val
+
+        return val
 
     def wins(self, position):
-        return tuple(_win_scan(position, self.config, False))
+        key = (position.masks, position.reserves, position.side, position.ply)
+        found = self.wins_cache.get(key)
+
+        if found is None:
+
+            found = tuple(_win_scan(position, self.config, False))
+            if len(self.wins_cache) < _MEMO_CAP:
+                self.wins_cache[key] = found
+
+        return found
 
     def has_win(self, position):
-        return _has_winning_move(position, self.config)
+        key = (position.masks, position.reserves, position.side, position.ply)
+        found =self.haswin_cache.get(key) 
+
+        if found is None:
+            full = self.wins_cache.get(key)
+
+            if full is not  None:
+                found = bool(full) 
+            else:
+                found = _has_winning_move(position, self.config)
+
+            if  len(self.haswin_cache) < _MEMO_CAP:
+                self.haswin_cache[key] = found
+ 
+        return found  
 
 
     def key(self, position):
@@ -767,7 +831,10 @@ class _Searcher:
         )
     
     def store(self, key, entry):
-        if key not in self.table and len( self.table) >= _TT_CAPACITY:
+        if not self.use_cache or self.capacity <= 0:
+            return
+
+        if key not in self.table and len( self.table) >= self.capacity:
 
             oldest = next(iter( self.table))
 
@@ -954,10 +1021,17 @@ class _Searcher:
             
         
         if depth <= 0:
+            if self.tactical_plies < 0:
+
+                return self.evaluate(position)
             return self.tactical( position, self.tactical_plies, alpha, beta, 1) 
         
         key = self.key(position)
-        entry = self.table.get(key)
+        entry = None
+
+        if self.use_cache:
+            entry = self.table.get(key)
+
         preferred = None
 
         if entry is not None:
@@ -1107,6 +1181,18 @@ class StudentAgent(Agent):
         self._history = {}
         self.last_stats = {}
 
+        self._eval_cache = {}
+        self._eval_owner = None
+        self._last_searcher = None
+
+    def _eval_cache_for(self, cfg, player): 
+
+        if self._eval_owner !=(cfg, player) or len(self._eval_cache) >= _MEMO_CAP:
+            self._eval_cache ={}
+            self._eval_owner = (cfg, player)
+
+        return self._eval_cache
+
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
 
@@ -1116,6 +1202,10 @@ class StudentAgent(Agent):
         """
 
         start = time.perf_counter() 
+
+        self._last_searcher = None
+
+        gc.freeze()
 
         ply = 2 * self._calls + player - 1 
         self._calls += 1
@@ -1152,8 +1242,10 @@ class StudentAgent(Agent):
         deadline = start + _GUARD_SEARCH * budget
 
 
-        search = _Searcher(cfg, player, deadline,  self._line_table, self._table, self._history)
+        search = _Searcher(cfg, player, deadline,  self._line_table, self._table, self._history, eval_cache=self._eval_cache_for(cfg, player))
+        
         chosen = search.decide(position, _from_move(fallb, cfg))
+        self._last_searcher = search
 
         guard = {'guard_checked': 0, 'guard_vetoes': 0, 'guard_unknown': False}
         guard_start = time.perf_counter()
